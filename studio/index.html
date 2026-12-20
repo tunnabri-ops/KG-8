@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KG-8 — Markdown Graph Studio</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2563eb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center;
+           padding: .8rem 1rem; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 1.05rem; margin: 0 .4rem 0 0; }
+  header .sub { opacity: .7; font-size: .85rem; }
+  button, label.file { border: 1px solid var(--line); background: transparent;
+    color: inherit; border-radius: .5rem; padding: .35rem .7rem; cursor: pointer; font: inherit; }
+  button:hover, label.file:hover { border-color: var(--accent); }
+  input[type="search"] { border: 1px solid var(--line); border-radius: .5rem;
+    padding: .35rem .6rem; background: transparent; color: inherit; font: inherit; min-width: 12rem; }
+  main { display: grid; grid-template-columns: 1fr 320px; min-height: calc(100vh - 57px); }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+  #stage { position: relative; min-height: 420px; }
+  svg { width: 100%; height: 100%; min-height: 420px; display: block; }
+  .edge { stroke: #888a; stroke-width: 1.2; }
+  .node circle { fill: var(--accent); cursor: pointer; }
+  .node text { font-size: 11px; fill: currentColor; pointer-events: none; }
+  .node.selected circle { fill: #d97706; }
+  .node.dim, .edge.dim { opacity: .18; }
+  aside { border-left: 1px solid var(--line); padding: 1rem; overflow: auto; }
+  aside h2 { font-size: .95rem; margin: 1.1rem 0 .4rem; }
+  aside h2:first-child { margin-top: 0; }
+  aside ul { margin: 0; padding-left: 1.1rem; }
+  .muted { opacity: .7; font-size: .88rem; }
+  .tag { border: 1px solid var(--line); border-radius: 1rem; padding: 0 .45rem;
+         font-size: .8rem; margin-right: .25rem; white-space: nowrap; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>KG-8</h1>
+  <span class="sub">Markdown notes as a graph</span>
+  <label class="file">Open .md files<input id="picker" type="file" accept=".md,.markdown,.mdx" multiple hidden></label>
+  <button id="sample" type="button">Load sample vault</button>
+  <input id="search" type="search" placeholder="Search notes…" aria-label="Search notes">
+  <span id="stats" class="muted"></span>
+</header>
+<main>
+  <section id="stage" aria-label="Note graph"></section>
+  <aside id="panel"><p class="muted">Open Markdown files, load the sample vault,
+    or run <code>kg8 serve &lt;dir&gt;</code> and this page loads your vault automatically.
+    Click a node to inspect its links.</p></aside>
+</main>
+<script src="/graph.js"></script>
+<script>
+'use strict';
+const SAMPLE = [
+  { path: 'index.md', content: '---\ntitle: Index\ntags: [meta]\n---\n# Index\nStart with [[Graph Theory]] or [[Note Taking]]. #meta' },
+  { path: 'graph-theory.md', content: '# Graph Theory\nNodes and edges. See [[Shortest Path]] and [notes](note-taking.md). #math' },
+  { path: 'shortest-path.md', content: '# Shortest Path\nBreadth-first search over [[Graph Theory]]. #math #algorithms' },
+  { path: 'note-taking.md', content: '# Note Taking\nLink notes like [[Graph Theory]]; audit with [[Missing Note]]. #workflow' },
+  { path: 'lonely.md', content: '# Lonely Note\nNothing links here yet. #workflow' },
+];
+let graph = null;
+let selected = null;
+let currentFiles = null;
+
+function layout(nodes, edges, width, height) {
+  const pos = new Map();
+  nodes.forEach((n, i) => {
+    const a = (i / Math.max(1, nodes.length)) * Math.PI * 2;
+    pos.set(n.id, { x: width / 2 + Math.cos(a) * width * 0.34,
+                    y: height / 2 + Math.sin(a) * height * 0.34, vx: 0, vy: 0 });
+  });
+  for (let step = 0; step < 220; step += 1) {
+    for (const a of nodes) for (const b of nodes) {
+      if (a === b) continue;
+      const pa = pos.get(a.id); const pb = pos.get(b.id);
+      const dx = pa.x - pb.x; const dy = pa.y - pb.y;
+      const d2 = Math.max(400, dx * dx + dy * dy);
+      pa.vx += (dx / d2) * 900; pa.vy += (dy / d2) * 900;
+    }
+    for (const e of edges) {
+      const pa = pos.get(e.from); const pb = pos.get(e.to);
+      const dx = pb.x - pa.x; const dy = pb.y - pa.y;
+      const d = Math.max(1, Math.hypot(dx, dy));
+      const pull = (d - 150) / d * 0.02;
+      pa.vx += dx * pull; pa.vy += dy * pull;
+      pb.vx -= dx * pull; pb.vy -= dy * pull;
+    }
+    for (const n of nodes) {
+      const p = pos.get(n.id);
+      p.vx += (width / 2 - p.x) * 0.002; p.vy += (height / 2 - p.y) * 0.002;
+      p.x = Math.min(width - 30, Math.max(30, p.x + p.vx));
+      p.y = Math.min(height - 30, Math.max(30, p.y + p.vy));
+      p.vx *= 0.82; p.vy *= 0.82;
+    }
+  }
+  return pos;
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function render() {
+  const stage = document.getElementById('stage');
+  const width = Math.max(520, stage.clientWidth || 800);
+  const height = Math.max(440, stage.clientHeight || 560);
+  const pos = layout(graph.nodes, graph.edges, width, height);
+  const neighbours = selected
+    ? new Set([selected, ...graph.nodes.find((n) => n.id === selected).outLinks,
+               ...graph.nodes.find((n) => n.id === selected).backlinks])
+    : null;
+  let svg = '<svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="Note graph">';
+  for (const e of graph.edges) {
+    const a = pos.get(e.from); const b = pos.get(e.to);
+    const dim = neighbours && !(neighbours.has(e.from) && neighbours.has(e.to));
+    svg += '<line class="edge' + (dim ? ' dim' : '') + '" x1="' + a.x + '" y1="' + a.y +
+           '" x2="' + b.x + '" y2="' + b.y + '"/>';
+  }
+  for (const n of graph.nodes) {
+    const p = pos.get(n.id);
+    const r = 7 + Math.min(10, (n.outLinks.length + n.backlinks.length) * 1.6);
+    const cls = 'node' + (n.id === selected ? ' selected' : '') +
+                (neighbours && !neighbours.has(n.id) ? ' dim' : '');
+    svg += '<g class="' + cls + '" data-id="' + esc(n.id) + '">' +
+           '<circle cx="' + p.x + '" cy="' + p.y + '" r="' + r + '"/>' +
+           '<text x="' + (p.x + r + 4) + '" y="' + (p.y + 4) + '">' + esc(n.title) + '</text></g>';
+  }
+  stage.innerHTML = svg + '</svg>';
+  stage.querySelectorAll('.node').forEach((el) => {
+    el.addEventListener('click', () => { selected = el.dataset.id; render(); showNode(selected); });
+  });
+  const a = window.KG8.audit(graph);
+  document.getElementById('stats').textContent =
+    a.notes + ' notes · ' + a.edges + ' edges · ' + a.brokenLinks.length + ' broken · ' + a.orphans.length + ' orphans';
+}
+
+function list(ids) {
+  if (!ids.length) return '<p class="muted">None</p>';
+  return '<ul>' + ids.map((id) => '<li><a href="#" data-note="' + esc(id) + '">' + esc(id) + '</a></li>').join('') + '</ul>';
+}
+
+function showNode(id) {
+  const n = graph.nodes.find((x) => x.id === id);
+  if (!n) return;
+  document.getElementById('panel').innerHTML =
+    '<h2>' + esc(n.title) + '</h2><p class="muted">' + esc(n.path) + ' · ' + n.words + ' words</p>' +
+    '<p>' + n.tags.map((t) => '<span class="tag">#' + esc(t) + '</span>').join('') + '</p>' +
+    '<h2>Links to</h2>' + list(n.outLinks) +
+    '<h2>Linked from</h2>' + list(n.backlinks) + auditHtml();
+  wirePanel();
+}
+
+function auditHtml() {
+  const a = window.KG8.audit(graph);
+  return '<h2>Audit</h2>' +
+    '<p class="muted">Broken links</p>' +
+    (a.brokenLinks.length
+      ? '<ul>' + a.brokenLinks.map((b) => '<li>' + esc(b.from) + ' → ' + esc(b.target) + '</li>').join('') + '</ul>'
+      : '<p class="muted">None</p>') +
+    '<p class="muted">Orphans</p>' + list(a.orphans);
+}
+
+function wirePanel() {
+  document.querySelectorAll('[data-note]').forEach((el) => {
+    el.addEventListener('click', (ev) => {
+      ev.preventDefault(); selected = el.dataset.note; render(); showNode(selected);
+    });
+  });
+}
+
+function loadFiles(files) {
+  currentFiles = files;
+  graph = window.KG8.buildGraph(files);
+  selected = null;
+  render();
+  document.getElementById('panel').innerHTML = '<h2>Vault</h2>' +
+    list(graph.nodes.map((n) => n.id)) + auditHtml();
+  wirePanel();
+}
+
+document.getElementById('sample').addEventListener('click', () => loadFiles(SAMPLE));
+document.getElementById('picker').addEventListener('change', async (event) => {
+  const files = [];
+  for (const file of event.target.files) files.push({ path: file.name, content: await file.text() });
+  if (files.length) loadFiles(files);
+});
+document.getElementById('search').addEventListener('input', (event) => {
+  if (!graph) return;
+  const q = event.target.value.trim();
+  if (!q && currentFiles) { loadFiles(currentFiles); return; }
+  const results = window.KG8.search(graph, q);
+  document.getElementById('panel').innerHTML = '<h2>Search</h2>' +
+    (results.length
+      ? '<ul>' + results.map((r) => '<li><a href="#" data-note="' + esc(r.id) + '">' +
+          esc(r.title) + '</a> <span class="muted">score ' + r.score + '</span></li>').join('') + '</ul>'
+      : '<p class="muted">No matches</p>');
+  wirePanel();
+});
+
+// When served by `kg8 serve`, load the vault from the local API.
+fetch('/api/graph').then((r) => (r.ok ? r.json() : null)).then((data) => {
+  if (data && data.nodes && data.nodes.length && window.KG8) {
+    graph = { nodes: data.nodes, edges: data.edges, broken: data.brokenLinks, notes: [] };
+    render();
+    document.getElementById('panel').innerHTML = '<h2>Vault</h2>' +
+      list(graph.nodes.map((n) => n.id)) + auditHtml();
+    wirePanel();
+  }
+}).catch(() => { /* opened as a file: sample / picker still work */ });
+</script>
+</body>
+</html>
